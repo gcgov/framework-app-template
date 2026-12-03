@@ -34,8 +34,9 @@ class router implements \gcgov\framework\interfaces\appRouter {
 		$routes = [];
 
 		//the base path comes from config.json (env var APP_BASE_PATH), so it can differ per
-		//environment with no code change; getBasePath() returns '/api' style ('/' at domain root)
-		$routePrepend = rtrim( \gcgov\framework\config::getBasePath(), '/' );
+		//environment with no code change. getRoutePrefix() is '' at the domain root and '/api'
+		//under a base path /api/, so a route is always the prefix plus a path that starts with '/'
+		$routePrepend = \gcgov\framework\config::getRoutePrefix();
 
 		//WIDGETS
 		$routes[] = new route( 'GET', $routePrepend.'/widgets', '\app\controllers\widget', 'getAll', true, [ constants::ROLE_WIDGET_READ ] );
@@ -45,7 +46,8 @@ class router implements \gcgov\framework\interfaces\appRouter {
 
 		//CLI example
 		//to run in command line: `vendor/bin/gf cli /cli/widgets`
-		$routes[] = new route( 'CLI', '/cli/widgets', '\app\controllers\widget', 'getAll', false );
+		//the last argument is the description `gf cli:list` and shell completion show
+		$routes[] = new route( 'CLI', '/cli/widgets', '\app\controllers\widget', 'getAll', false, [], false, 'List the first page of widgets' );
 
 		return $routes;
 	}

@@ -6,6 +6,7 @@ namespace app\tests\Unit;
 
 use gcgov\framework\models\unifiedConfig;
 use gcgov\framework\services\environment\configLoader;
+use gcgov\framework\services\environment\dotEnvLoader;
 use gcgov\framework\services\environment\environmentException;
 use PHPUnit\Framework\TestCase;
 
@@ -53,6 +54,12 @@ final class ConfigFilesTest extends TestCase {
 		foreach( self::DEV_ENVIRONMENT as $name => $value ) {
 			$this->setEnv( $name, $value );
 		}
+
+		// Prime the .env load while every documented variable is set, so a developer's
+		// own .env cannot later satisfy a reference this test deliberately clears.
+		// loadOnce() is a no-op after the first call, and the real environment always
+		// beats a file, so the values above are what config.json resolves against.
+		dotEnvLoader::loadOnce( self::ROOT );
 	}
 
 
@@ -296,6 +303,38 @@ final class ConfigFilesTest extends TestCase {
 
 		foreach( $interpolated as $name ) {
 			$this->assertMatchesRegularExpression( '/^' . preg_quote( $name, '/' ) . '=/m', $example, $name . ' is interpolated by docker-compose.yml but .env.example does not declare it' );
+		}
+	}
+
+
+	/**
+	 * The CORS origins become keys in an nginx `map`, and a duplicate key stops nginx
+	 * from starting - so equal defaults are a stack that will not boot.
+	 */
+	public function testTheCorsOriginsAreDistinct(): void {
+		$environment = $this->composeService( 'nginx' )[ 'environment' ] ?? [];
+		$origins     = [];
+		foreach( $environment as $name => $value ) {
+			if( str_starts_with( (string)$name, 'CORS_ORIGIN_' ) ) {
+				$origins[] = $value;
+			}
+		}
+
+		$this->assertNotEmpty( $origins );
+		$this->assertSame( $origins, array_unique( $origins ), 'a duplicate nginx map key is fatal at container start' );
+	}
+
+
+	/**
+	 * .env.example declares every config.json reference with a local value, so a fresh
+	 * `cp .env.example .env` boots and `gf env --init` has nothing to add. A reference
+	 * added to config.json without a line here fails this test rather than the first boot.
+	 */
+	public function testEnvExampleDeclaresEveryConfigReference(): void {
+		$example = (string)file_get_contents( self::ROOT . '/.env.example' );
+
+		foreach( array_keys( configLoader::references( self::ROOT ) ) as $name ) {
+			$this->assertMatchesRegularExpression( '/^' . preg_quote( $name, '/' ) . '=\S/m', $example, $name . ' is referenced by config.json but .env.example gives it no local value' );
 		}
 	}
 

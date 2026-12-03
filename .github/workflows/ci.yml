@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  # The prod image is php:8.4-fpm; composer.lock is resolved for that platform
+  # The prod image is php:8.4-fpm-bookworm; composer.lock is resolved for that platform
   # (see config.platform in composer.json). Keep these in step. Both this and the image
   # float to the newest 8.4 patch; config.platform.php is the floor (see DOCKER.md).
   PHP_VERSION: '8.4'
@@ -19,11 +19,11 @@ jobs:
     name: PHPStan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ env.PHP_VERSION }}
-          extensions: mongodb, sodium, fileinfo, pdo, imagick
+          extensions: mongodb, sodium, fileinfo, pdo, zip
           tools: composer:v2
           coverage: none
       # composer install treats a lock that disagrees with composer.json as a warning and
@@ -31,31 +31,89 @@ jobs:
       # surfaces later as confusing class-not-found errors. validate exits non-zero, here,
       # naming the problem.
       - run: composer validate --no-check-publish --no-check-all
-      # Installs from the committed composer.lock, which pins gcgov/framework to a
-      # published release.
       - run: composer install --no-interaction --no-progress --prefer-dist
       - run: composer phpstan
 
   phpunit:
     name: PHPUnit
     runs-on: ubuntu-latest
+    env:
+      APP_TEST_MONGO_URI: mongodb://127.0.0.1:27017
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - name: Start MongoDB with replication enabled
+        # Deliberately not a `services:` container: replication is a mongod startup
+        # flag and a service container can't pass one (`services.<id>.options` takes
+        # `docker create` flags, not the container's command), so `mongo:7` came up as
+        # a standalone and every replSetInitiate answered "This node was not started
+        # with replication enabled". Started before the PHP toolchain so the server is
+        # up by the time the replica set is initiated below.
+        run: |
+          docker run --detach --name mongodb \
+            --publish 127.0.0.1:27017:27017 \
+            mongo:7 --replSet rs0 --bind_ip_all
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ env.PHP_VERSION }}
-          extensions: mongodb, sodium, fileinfo, pdo, imagick
+          extensions: mongodb, sodium, fileinfo, pdo, zip
           tools: composer:v2
-          coverage: none
+          coverage: pcov
       - run: composer validate --no-check-publish --no-check-all
       - run: composer install --no-interaction --no-progress --prefer-dist
-      - run: composer test
+      - name: Initialize the MongoDB replica set
+        # every framework write runs in a transaction, which needs an initiated
+        # replica set with an elected primary
+        run: php tools/init-mongo-replica-set.php || { docker logs mongodb; exit 1; }
+      - name: Run PHPUnit with coverage
+        run: composer test:coverage && composer coverage:check
+
+  code-style:
+    name: Code style
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          tools: php-cs-fixer:3
+          coverage: none
+      - name: Check formatting
+        run: php-cs-fixer fix --dry-run --diff
+
+  config:
+    name: Configuration resolves
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          extensions: mongodb, sodium, fileinfo, pdo, zip
+          tools: composer:v2
+          coverage: none
+      - run: composer install --no-interaction --no-progress --prefer-dist
+      # tests/Unit/ConfigFilesTest.php is the authority on the manifest — it derives it
+      # from config.json itself and asserts every reference is required. This job proves
+      # the same thing through the real CLI binary, which is what a developer and a
+      # container entrypoint actually run. Values are dummies; the point is that it
+      # resolves.
+      - name: gf env resolves against a complete variable set
+        env:
+          APP_TYPE: local
+          APP_ROOT_URL: https://ci.invalid
+          APP_BASE_PATH: /
+          APP_REDIRECT_AFTER_LOGIN: https://ci.invalid/auth/sign-in
+          APP_REDIRECT_AFTER_LOGOUT: https://ci.invalid/auth/sign-out
+          APP_JWT_KEY_PATH: srv/jwtCertificates/
+          MONGO_DATABASE: appCi
+          MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
+        run: vendor/bin/gf env
 
   nginx:
     name: Nginx config lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Render the template and validate nginx config
         # nginx -t resolves the fastcgi_pass host while it loads the config, and outside
         # compose no host is called php. --add-host gives the name an address; nothing
@@ -80,7 +138,7 @@ jobs:
       matrix:
         target: [php, nginx]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build
         run: docker build --target ${{ matrix.target }} --build-arg APP_VERSION=ci -t app:${{ matrix.target }} .
 
@@ -89,10 +147,11 @@ jobs:
         run: |
           set -eux
           docker run --rm --entrypoint test app:php -f config.json
-          # JWT keys and .env are gitignored, so they must not have reached the build
-          # context. If either appears, authentication material is baked into a layer.
+          # .env is gitignored, so it must not have reached the build context.
           ! docker run --rm --entrypoint test app:php -e .env
-          ! docker run --rm --entrypoint test app:php -d srv/jwtCertificates
+          # srv/jwtCertificates exists (its .gitignore is committed) but must be empty
+          # of key material — signing keys are provisioned at runtime, never baked in.
+          ! docker run --rm --entrypoint sh app:php -c 'ls srv/jwtCertificates/*.pem srv/jwtCertificates/guids.json 2>/dev/null | grep .'
 
       - name: php — runs as a non-root user with a valid FPM config
         if: matrix.target == 'php'
@@ -122,6 +181,23 @@ jobs:
           # Must be >= nginx client_max_body_size (1024m), or a large upload is accepted
           # by nginx and then rejected by PHP after crossing the wire.
           docker run --rm --entrypoint php app:php -r 'exit(ini_get("post_max_size") === "1024M" ? 0 : 1);'
+
+      - name: php — chrome-headless-shell is installed and runnable
+        if: matrix.target == 'php'
+        # Asserting the binary starts catches a missing shared library, which otherwise
+        # surfaces as a 500 the first time somebody renders a PDF.
+        run: |
+          set -eux
+          docker run --rm --entrypoint test app:php -f srv/chrome/installation.json
+          docker run --rm --entrypoint php app:php -r '
+            require "vendor/autoload.php";
+            $p = \gcgov\framework\services\chrome\chromeInstallation::getExecutablePath("/var/www/app/srv");
+            if ($p === null) { fwrite(STDERR, "no chrome installation\n"); exit(1); }
+            echo $p, "\n";
+            exec(escapeshellarg($p) . " --version 2>&1", $out, $code);
+            echo implode("\n", $out), "\n";
+            exit($code === 0 ? 0 : 1);
+          '
 
       - name: nginx — serves the application's static assets
         if: matrix.target == 'nginx'

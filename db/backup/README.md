@@ -5,7 +5,7 @@ from, and `docker compose run --rm mongo-restore` restores it into the developme
 database:
 
 ```bash
-mongodump --uri="<source uri>" --db=myapp --out=db/backup   # writes db/backup/myapp/
+mongodump --uri="<source uri>" --db=app --out=db/backup   # writes db/backup/app/
 docker compose run --rm mongo-restore
 ```
 

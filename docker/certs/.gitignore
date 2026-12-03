@@ -1,0 +1,4 @@
+# Root CA certificates for a proxy that inspects HTTPS. See the Dockerfile base stage
+# and LOCAL-DEVELOPMENT.md. Each one is specific to a network, so none is committed.
+*
+!.gitignore

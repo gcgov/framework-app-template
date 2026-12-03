@@ -1,0 +1,83 @@
+# Dependabot opens a pull request when a dependency has a newer version.
+#
+# What happens to the pull request is in two workflows:
+#
+#   dependabot-auto-merge.yml  arms auto-merge on a minor or patch update, and on a security
+#                              update that is not a major bump. The pull request merges when
+#                              the required CI checks pass. Every other update waits for a
+#                              person.
+#   auto-release.yml           runs when CI passes on main. If every commit since the last
+#                              v* tag is Dependabot's, it tags the next patch version and
+#                              starts release.yml, which deploys that tag.
+#
+# Security updates are not listed here. Dependabot opens them on its own when a Dependabot
+# alert opens, if Dependabot security updates are on in the repository settings.
+#
+# Each ecosystem groups its minor and patch updates into one pull request. One pull request
+# per week keeps composer.lock free of conflicts between sibling pull requests, and gives one
+# Release instead of five. A major update always gets a pull request of its own, so a person
+# reads it.
+#
+# Monday 05:00 Eastern: the pull requests open, merge and deploy before the work day starts.
+
+version: 2
+updates:
+  # composer.json and composer.lock. config.platform.php pins resolution to the PHP the image
+  # runs, and Dependabot respects it.
+  #
+  # increase-if-necessary: a minor or patch update inside a caret range changes composer.lock
+  # alone. composer.json changes only when the new version is outside its constraint.
+  - package-ecosystem: "composer"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "America/New_York"
+    versioning-strategy: "increase-if-necessary"
+    commit-message:
+      prefix: "deps"
+      prefix-development: "deps-dev"
+    groups:
+      composer:
+        update-types: ["minor", "patch"]
+
+  # The Dockerfile base images: php:8.4-fpm-bookworm and nginx:1.31-alpine, and the golang
+  # image that builds supercronic for the scheduler service. golang builds one static
+  # binary and ships nothing else, so its minor and patch updates merge like the others.
+  # SUPERCRONIC_VERSION is a build argument, not an image, and Dependabot does not read
+  # it: bump it by hand.
+  #
+  # php stays on 8.4. A new PHP minor is a platform change: composer.json, config.platform.php
+  # and CI's PHP_VERSION move with it, in one pull request a person writes. Without the ignore
+  # rule, Dependabot reads 8.4 → 8.5 as a minor update and auto-merge would ship it.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "America/New_York"
+    commit-message:
+      prefix: "docker"
+    ignore:
+      - dependency-name: "php"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      docker:
+        update-types: ["minor", "patch"]
+
+  # The actions the workflows use. A change here alters no image, so auto-release.yml does
+  # not tag a Release for it.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "America/New_York"
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        update-types: ["minor", "patch"]

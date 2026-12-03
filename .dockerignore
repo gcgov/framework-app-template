@@ -16,6 +16,12 @@ srv/profile/*
 logs/*
 !**/.gitignore
 
+# Never in the build context, so never in a layer: the JWT signing keys are
+# provisioned at runtime, and chrome-headless-shell is installed by the chrome
+# build stage rather than copied from a developer's working tree.
+srv/jwtCertificates/*
+srv/chrome/*
+
 # A restore source is a copy of a database, and the php stage does `COPY . /var/www/app`.
 # Keep backups out of the build context entirely — the local stack bind-mounts them.
 db/backup/*

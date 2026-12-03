@@ -11,16 +11,18 @@ container images — nginx and PHP-FPM — and keeps every secret out of the com
 
 2. Bootstrap it. Docker and git are the only prerequisites — PHP on the host is optional:
    ```bash
-   cp .env.example .env                 # the variables docker compose itself needs
+   cp .env.example .env                 # local values for compose and config.json
    docker compose build php
-   docker compose run --rm php vendor/bin/gf init --title="Permits API"
+   docker compose run --rm php vendor/bin/gf init --title="Permits API" --skip-chrome
    ```
-   `gf init` writes the title and a freshly minted guid into `config.json`, appends the variables
-   `config.json` references to `.env`, generates JWT signing keypairs, and installs
-   chrome-headless-shell. It is non-interactive, so it also works from a scaffolding script or a
-   devcontainer. The working tree is bind-mounted, so all of that lands on your host.
+   `gf init` writes the title and a freshly minted guid into `config.json`, appends to `.env` any
+   variable `config.json` references that `.env` lacks, and generates JWT signing keypairs. It is
+   non-interactive, so it also works from a scaffolding script or a devcontainer. The working tree
+   is bind-mounted, so all of that lands on your host. `--skip-chrome` skips a download the image
+   already holds: the `chrome` build stage bakes chrome-headless-shell in.
 
-3. Fill in `.env`, then check it:
+3. Check `.env`. `.env.example` gives every reference a local development value, so a fresh copy
+   resolves as it stands:
    ```bash
    docker compose run --rm php vendor/bin/gf env    # does it resolve? names the first thing missing
    ```
@@ -44,6 +46,9 @@ container images — nginx and PHP-FPM — and keeps every secret out of the com
 
 5. Try the `widget` module, then write your own models, controllers, and routes.
 
+6. Finish the setup that is specific to your repository. [After you generate](#after-you-generate)
+   has the list.
+
 To work against real data rather than an empty database, put a `mongodump` in
 `db/backup/{DatabaseName}/` and run `docker compose run --rm mongo-restore`. It restores over the
 compose network, so your host needs no MongoDB tools, and it can write to no database but this
@@ -51,6 +56,23 @@ stack's.
 
 **[LOCAL-DEVELOPMENT.md](LOCAL-DEVELOPMENT.md) is the full walkthrough**, through signing in and
 writing a document, with a troubleshooting table.
+
+## After you generate
+
+Things the template cannot know about your application:
+
+1. In `.github/workflows/release.yml`, set `app` to your repository name and `zone` to the Zone
+   that runs it. Everything in `gcgov/deploy` derives from `app`.
+2. Do the one-time setup for Dependabot auto-merge in [DOCKER.md](DOCKER.md#one-time-setup):
+   repository settings, a ruleset on `main`, and a GitHub App whose keys are Dependabot secrets.
+   Until then, Dependabot opens pull requests and nothing merges on its own.
+3. Push the first `vX.Y.Z` tag by hand. `auto-release.yml` counts from the newest one and does
+   nothing until one exists.
+4. List your collections in `tests/Integration/IntegrationTestCase.php`, so each integration
+   test starts from an empty collection.
+5. If the application renders no PDFs, remove the `chrome` build stage.
+   [DOCKER.md](DOCKER.md#headless-chrome) lists the lines.
+6. Replace the `widget` module, its tests, and the `Widget.*` roles in `app/constants.php`.
 
 ## Adding what you need
 
@@ -103,37 +125,40 @@ boot rather than serve routes that look protected and are not.
   them live in the framework, at
   [readme/local-development.md](https://github.com/gcgov/framework/blob/main/readme/local-development.md) — that copy stays current, this one
   is frozen at Scaffold time.
-- **[DOCKER.md](DOCKER.md)** — the images, secrets as provisioned files, health checks, TLS, and
-  how a Release reaches a host.
+- **[DOCKER.md](DOCKER.md)** — the images, secrets as provisioned files, health checks, headless
+  Chrome, Scheduled Tasks, Dependabot updates, TLS, and how a Release reaches a host.
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — the house code style, the composer commands, and the
+  two test tiers.
 - The `gf` CLI: `vendor/bin/gf` (`gf init`, `gf env`, `gf cli`, `gf db:run`, `gf migrate`, …).
 - Framework docs: [environment variables](https://github.com/gcgov/framework/blob/main/readme/environment-variables.md)
   · [the gf CLI](https://github.com/gcgov/framework/blob/main/readme/gf.md).
 
-## Running the CI checks (phpstan + phpunit)
+## Running the CI checks
 
-`composer.json` requires `gcgov/framework: ^7.0@RC` and `composer.lock` pins the exact release.
-The `@RC` stability flag is there because v7 is currently a release candidate; at `v7.0.0` it
-becomes plain `^7.0`:
-
-```bash
-scripts/adopt-framework-release.sh '^7.0'
-```
+`composer.json` requires `gcgov/framework: ^7.2`, and the committed `composer.lock` pins the exact
+release. Dependabot moves it (see [DOCKER.md](DOCKER.md#dependency-updates)).
 
 To run the checks:
 
 ```bash
 composer install --prefer-dist          # add --ignore-platform-req=ext-mongodb if the extension isn't loaded
-composer ci                             # = composer phpstan && composer test
+composer ci                             # = phpstan, then the php-cs-fixer check, then the unit suite
+composer test:integration               # needs APP_TEST_MONGO_URI pointed at a replica set
 ```
 
-The tests shim `ext-mongodb` when it is absent (`tests/bootstrap.php`), so the suite runs without
-a live MongoDB.
+The unit tests shim `ext-mongodb` when it is absent (`tests/bootstrap.php`), so that suite runs
+without a live MongoDB. The integration tests skip when `APP_TEST_MONGO_URI` is unset. In CI the
+`phpunit` job starts a `mongo:7` replica set, runs both suites with coverage, and fails below the
+floor in `composer.json`'s `coverage:check` script.
 
-`composer.lock` is resolved for PHP 8.4.0 (`config.platform.php`), which is what the production
-image runs — without that pin, resolving on a newer PHP locks packages that will not install in
-the image. Keep the pin, the `php` constraint, and the Dockerfile's base image in step — and
-never use blanket `--ignore-platform-reqs`, which discards the pin along with the extension
-checks.
+`composer.lock` is resolved for the PHP that `config.platform.php` names, which is the floor of
+what the production image runs — without that pin, resolving on a newer PHP locks packages that
+will not install in the image. Keep the pin, the `php` constraint, and the Dockerfile's base image
+in step — and never use blanket `--ignore-platform-reqs`, which discards the pin along with the
+extension checks.
+
+A Claude Code on the web session installs PHP 8.4 and the dependencies through
+`.claude/hooks/session-start.sh`. `.claude/CLAUDE.md` has the details.
 
 ## Local development without Docker
 

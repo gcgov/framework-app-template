@@ -1,8 +1,8 @@
 parameters:
 	level: 5
-	# Analysis runs against composer-ci.json (copied to composer.json by CI),
-	# which pins the framework and sibling services to local path repos so the
-	# Windows-only production composer.json path repository can stay untouched.
+	# One composer.json since v7: the framework is a published package installed
+	# from the committed lock, and the four framework-service packages it replaced
+	# are gone (the framework declares a conflict against them).
 	paths:
 		- app
 	tmpDir: .phpstan-cache

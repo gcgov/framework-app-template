@@ -83,8 +83,9 @@ main() {
 	# the whole dump root, which is what lets several databases sit in db/backup side by
 	# side. Pointing it at the root rather than at the database directory is also what
 	# keeps the namespaces coming from the directory names. mongorestore logs "don't know
-	# what to do with file .gitignore, skipping..." for the file that keeps db/backup in
-	# git — it is reading the root, and that line is expected.
+	# what to do with file ..., skipping..." for .gitignore and README.md, the files that
+	# keep db/backup in git, and for the prelude.json newer mongodump versions write. It is
+	# reading the root, and those lines are expected.
 	local restore_arguments=( --drop --nsInclude="$source_database.*" )
 
 	local gzipped_files=( "$source_directory"/*.bson.gz )
