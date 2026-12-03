@@ -50,4 +50,49 @@ namespace MongoDB\BSON {
 			}
 		}
 	}
+
+	if ( !class_exists( UTCDateTime::class, false ) ) {
+		final class UTCDateTime implements Type, \Stringable {
+			private int $milliseconds;
+
+			public function __construct( int|string|\DateTimeInterface|null $milliseconds = null ) {
+				if ( $milliseconds === null ) {
+					$this->milliseconds = (int) floor( microtime( true ) * 1000 );
+				}
+				elseif ( $milliseconds instanceof \DateTimeInterface ) {
+					$this->milliseconds = (int) $milliseconds->format( 'Uv' );
+				}
+				else {
+					$this->milliseconds = (int) $milliseconds;
+				}
+			}
+
+			public function toDateTime(): \DateTime {
+				return \DateTime::createFromFormat( 'U.v', sprintf( '%d.%03d', intdiv( $this->milliseconds, 1000 ), abs( $this->milliseconds ) % 1000 ), new \DateTimeZone( 'UTC' ) ) ?: new \DateTime( '@' . intdiv( $this->milliseconds, 1000 ) );
+			}
+
+			public function __toString(): string {
+				return (string) $this->milliseconds;
+			}
+		}
+	}
+}
+
+namespace MongoDB\Driver\Exception {
+
+	if ( !interface_exists( Exception::class, false ) ) {
+		interface Exception extends \Throwable {}
+	}
+
+	if ( !class_exists( RuntimeException::class, false ) ) {
+		class RuntimeException extends \RuntimeException implements Exception {}
+	}
+
+	if ( !class_exists( InvalidArgumentException::class, false ) ) {
+		class InvalidArgumentException extends \InvalidArgumentException implements Exception {}
+	}
+
+	if ( !class_exists( CommandException::class, false ) ) {
+		class CommandException extends RuntimeException {}
+	}
 }

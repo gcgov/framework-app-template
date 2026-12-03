@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+#
+# The entrypoint of the scheduler service: the container that runs this application's
+# Scheduled Tasks. gcgov/deploy starts it from this php image, with the php service's
+# environment and secrets, and sets two variables:
+#
+#   SCHEDULE   the Scheduled Tasks, one per line (the format is below)
+#   TZ         the time zone the schedule is read in, for example America/New_York
+#
+# Usage:
+#
+#   gcgov-scheduler            check SCHEDULE, then run it under supercronic
+#   gcgov-scheduler --check    check SCHEDULE, print the crontab it becomes, and exit
+#   gcgov-scheduler --health   exit 0 once the checks passed and the schedule runs: the
+#                              healthcheck of the scheduler service
+#
+# Format. One Scheduled Task per line. A blank line, or a line that starts with #, is
+# ignored:
+#
+#   <when>  <kind>  <target>
+#
+#   */5 * * * *   cli   /cli/widgets-purge
+#   @daily        cli   /cli/ensure-indexes
+#
+# <when> is five cron fields (minute, hour, day of month, month, day of week), or one of
+# @hourly, @daily, @midnight, @weekly, @monthly, @yearly and @annually. Nothing else:
+# supercronic also reads seconds, years and @every, and a schedule that uses them reads
+# differently to everyone who knows cron.
+#
+# <kind> is what runs. `cli` is the only kind. Its target is a CLI route of this
+# application, with an optional query string, and it runs as `vendor/bin/gf cli <target>`.
+# The kind is written out so that a second kind (a script that ships in the image) can be
+# added later without making an existing line mean something new. See gcgov/deploy
+# docs/plans/scheduled-scripts.md.
+#
+# Every check fails CLOSED. A schedule this script cannot read stops the container, and
+# gcgov-deploy then reports the Release as failed and rolls it back. A task that silently
+# never runs is the one failure a schedule cannot report on its own.
+#
+# A task never overlaps itself: supercronic skips a run while the previous run of the same
+# line is still going. A route that must never run twice at once can rely on that.
+
+set -euo pipefail
+
+readonly APP_ROOT="${SCHEDULER_APP_ROOT:-/var/www/app}"
+
+# One cron field: digits, names (jan, mon), and the operators * / , -.
+readonly FIELD_PATTERN='^[0-9A-Za-z*/,-]+$'
+readonly ZONE_PATTERN='^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$'
+readonly MACROS=' @hourly @daily @midnight @weekly @monthly @yearly @annually '
+
+# A CLI route, and an optional query string for its options (?dryRun=1&limit=10). The
+# target reaches a shell command line, so the character set has no quote, no space, no $
+# and no %. The crontab quotes it, so & and ? are safe.
+readonly ROUTE_PATTERN='^/[A-Za-z0-9][A-Za-z0-9/_.-]*(\?[A-Za-z0-9_.~=&-]*)?$'
+
+# Written once every check passed, just before the schedule starts. gcgov-deploy counts a
+# container with no healthcheck as ready the moment it runs, which is before the checks
+# finish, so the scheduler service's healthcheck reads this file instead. /tmp is the
+# container's own: a new container starts without it, and run mode removes it first,
+# because a restarted container keeps its files.
+readonly READY_FILE="${SCHEDULER_READY_FILE:-/tmp/gcgov-scheduler.ready}"
+
+# A ceiling, not a target. A stack with more Scheduled Tasks than this is a job queue.
+readonly MAX_TASKS=32
+
+log() { printf 'gcgov-scheduler: %s\n' "$*" >&2; }
+die() { printf 'gcgov-scheduler: error: %s\n' "$*" >&2; exit 1; }
+
+# The crontab: the time zone, then one line per Scheduled Task, in the order of SCHEDULE.
+CRONTAB=''
+# The CLI routes the schedule names, without their query strings.
+ROUTES=()
+TASKS=0
+
+main() {
+	local mode='run'
+	case "${1:-}" in
+		'') ;;
+		--check) mode='check' ;;
+		--health) [ -e "$READY_FILE" ]; exit ;;
+		*) die "unknown argument '$1'. Usage: gcgov-scheduler [--check | --health]" ;;
+	esac
+
+	# Unset is a mistake, such as a misspelled variable name in the compose file. Set and
+	# empty is a decision: the service runs and nothing is scheduled.
+	if [ -z "${SCHEDULE+set}" ]; then
+		die 'SCHEDULE is not set. Set it in the scheduler service of the compose file, empty to schedule nothing.'
+	fi
+	# The same five fields mean different hours in different zones, so the zone is part
+	# of the schedule. The container default is UTC; the county works in Eastern time.
+	if [ -z "${TZ:-}" ]; then
+		die 'TZ is not set. Set it in the scheduler service, for example TZ: America/New_York. The schedule is read in that zone.'
+	fi
+	[[ "$TZ" =~ $ZONE_PATTERN ]] || die "TZ '$TZ' is not a time zone name, such as America/New_York"
+
+	# CRON_TZ, not TZ alone. supercronic reads TZ through Go, which falls back to UTC
+	# without a word for a name it does not know. CRON_TZ makes supercronic load the zone
+	# itself and refuse a name it does not know, so `supercronic -test` catches a typo.
+	CRONTAB="CRON_TZ=$TZ"$'\n'
+	parse "$SCHEDULE"
+
+	if [ "$mode" = 'check' ]; then
+		printf '%s' "$CRONTAB"
+		return 0
+	fi
+
+	rm -f "$READY_FILE"
+
+	if [ "$TASKS" -eq 0 ]; then
+		log 'SCHEDULE holds no tasks. Nothing will run.'
+		: > "$READY_FILE"
+		idle
+	fi
+
+	assert_routes_exist
+
+	local crontab
+	crontab="$(mktemp)"
+	printf '%s' "$CRONTAB" > "$crontab"
+	supercronic -test "$crontab" >/dev/null || die 'supercronic refused the crontab built from SCHEDULE.'
+
+	log "running $TASKS task(s) in TZ=$TZ:"
+	printf '%s' "$CRONTAB" | sed 's/^/  /' >&2
+	: > "$READY_FILE"
+	exec supercronic "$crontab"
+}
+
+# Read each line of the schedule, check it, and add its crontab line.
+parse() {
+	local schedule="$1" line number=0
+	local -a words
+	while IFS= read -r line || [ -n "$line" ]; do
+		number=$(( number + 1 ))
+		read -ra words <<<"$line"
+		if [ "${#words[@]}" -eq 0 ] || [ "${words[0]:0:1}" = '#' ]; then
+			continue
+		fi
+		parse_task "$number" "${words[@]}"
+	done <<<"$schedule"
+}
+
+parse_task() {
+	local number="$1"; shift
+	local where="SCHEDULE line $number"
+	local when kind target route field
+	local -a rest
+
+	if [ "${1:0:1}" = '@' ]; then
+		case "$MACROS" in
+			*" $1 "*) ;;
+			*) die "$where: '$1' is not one of$MACROS" ;;
+		esac
+		when="$1"
+		shift
+	else
+		[ "$#" -ge 5 ] || die "$where: expected five cron fields, a kind and a target, found '$*'"
+		for field in "$1" "$2" "$3" "$4" "$5"; do
+			[[ "$field" =~ $FIELD_PATTERN ]] || die "$where: '$field' is not a cron field"
+		done
+		when="$1 $2 $3 $4 $5"
+		shift 5
+	fi
+
+	[ "$#" -ge 1 ] || die "$where: no kind after '$when'. Expected: $when cli /cli/<route>"
+	kind="$1"
+	shift
+	rest=( "$@" )
+
+	case "$kind" in
+		cli)
+			[ "${#rest[@]}" -eq 1 ] || die "$where: a cli task takes one target, the route, found '${rest[*]:-}'"
+			target="${rest[0]}"
+			[[ "$target" =~ $ROUTE_PATTERN ]] \
+				|| die "$where: '$target' is not a CLI route. Expected /cli/<route>, with an optional ?query"
+			case "$target" in
+				*//*|*/./*|*/../*) die "$where: '$target' is not a CLI route. A route has no empty, . or .. segment" ;;
+			esac
+			route="${target%%\?*}"
+			ROUTES+=( "$route" )
+			CRONTAB+="$when cd $APP_ROOT && exec vendor/bin/gf cli '$target'"$'\n'
+			;;
+		script)
+			die "$where: the script kind is planned, not built. See gcgov/deploy docs/plans/scheduled-scripts.md"
+			;;
+		*)
+			die "$where: '$kind' is not a kind of task. The only kind is cli. Check that <when> is exactly five cron fields or one @macro"
+			;;
+	esac
+
+	TASKS=$(( TASKS + 1 ))
+	[ "$TASKS" -le "$MAX_TASKS" ] || die "SCHEDULE holds more than $MAX_TASKS tasks"
+}
+
+# Each route must be a CLI route of THIS Release. A schedule lives in gcgov/deploy and a
+# route lives here, so a Release can remove a route that the schedule still names. The
+# check makes that deploy fail and roll back, instead of a task that fails every run.
+assert_routes_exist() {
+	local listing route
+	listing="$(cd "$APP_ROOT" && vendor/bin/gf cli:list 2>&1)" \
+		|| die "vendor/bin/gf cli:list failed, so the scheduled routes cannot be checked: $listing"
+	# cli:list prints a table, and the route is its first column: `| /cli/<route>  | ...`.
+	# Matching the first column only keeps a route named in another route's description
+	# from passing.
+	for route in "${ROUTES[@]}"; do
+		grep -qE "^\|[[:space:]]+$(escape_ere "$route")[[:space:]]+\|" <<<"$listing" \
+			|| die "'$route' is not a CLI route of this Release. vendor/bin/gf cli:list lists the routes it has."
+	done
+}
+
+# A route as a literal in an extended regular expression. Only . can occur in a route
+# that ROUTE_PATTERN accepts and means something in a regular expression.
+escape_ere() {
+	printf '%s' "${1//./\\.}"
+}
+
+# Stay up with nothing to run, so the stack stays healthy, and stop at once on SIGTERM.
+idle() {
+	trap 'exit 0' TERM INT
+	sleep infinity &
+	wait
+	exit 0
+}
+
+main "$@"

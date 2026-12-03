@@ -21,34 +21,62 @@ but nothing below needs it.
 
 The stack publishes **8080** (the API) and **27017** (MongoDB). Change either in `.env`.
 
+### Behind a proxy that inspects HTTPS
+
+Some networks route HTTPS through a proxy that re-signs every site with its own root
+certificate. Your computer trusts that certificate. The build container does not, so
+`docker compose build php` fails at `pecl install mongodb` with
+`No releases available for package "pecl.php.net/mongodb"`. pecl reports this message for
+any failed download and does not show the certificate error. Give the build the proxy's
+root certificate:
+
+1. Open `https://pecl.php.net` in a browser on the same network.
+2. Open the certificate details from the address bar.
+3. Select the top certificate in the chain. This is the proxy's root, not the site's certificate.
+4. Export it. Base-64 (PEM) or DER both work.
+5. Save it in `docker/certs/` as a `.crt`, `.cer` or `.pem` file, one certificate per file.
+6. Run `docker compose build php` again.
+
+The build adds every certificate in `docker/certs/` to the image's trusted store, and
+certificate checks stay on. The folder's contents are gitignored: the certificate belongs to
+your network, not to the repository. Do not turn off certificate checks instead.
+
 ## 2. Bootstrap
 
 ```bash
 git clone https://github.com/<org>/<your-app>.git && cd <your-app>
-cp .env.example .env                  # the variables docker compose itself needs
+cp .env.example .env                  # local values for compose and config.json
 docker compose build php
-docker compose run --rm php vendor/bin/gf init --title="My API"
+docker compose run --rm php vendor/bin/gf init --title="My API" --skip-chrome
 ```
 
-`gf init` writes the title and a minted guid into `config.json`, appends the variables
-`config.json` references to `.env`, generates JWT signing keypairs into `srv/jwtCertificates/`, and
-installs chrome-headless-shell (`--skip-chrome` to skip ~150 MB). The working tree is bind-mounted,
-so all of it lands on your host. It is idempotent — re-run it as your `config.json` grows.
+`gf init` writes the title and a minted guid into `config.json`, appends to `.env` any variable
+`config.json` references that `.env` does not already declare, and generates JWT signing keypairs
+into `srv/jwtCertificates/`. The working tree is bind-mounted, so all of it lands on your host,
+and the keys are gitignored. It is idempotent — re-run it as your `config.json` grows.
+
+`.env.example` already declares every `config.json` reference with a local development value, so
+on a fresh copy there is nothing for `gf init` to append. `--skip-chrome` skips a ~150 MB download:
+the `chrome` build stage already puts chrome-headless-shell in the image. You only need
+`gf chrome:install` when you run without Docker.
 
 **One `.env`, not two.** Docker compose interpolates `${HTTP_PORT}` and the CORS origins from
 `.env` and never reads `.env.local`, so a compose variable put there is ignored with no warning.
 `gf env --init` appends to the same file rather than replacing it.
 
-## 3. Fill in `.env`
+## 3. Check `.env`
+
+The copy from `.env.example` already holds these values. Change one only when your setup differs,
+and add a line for each reference you add to `config.json`:
 
 ```bash
 APP_TYPE=local
 APP_ROOT_URL=http://localhost:8080
 APP_BASE_PATH=/
-APP_REDIRECT_AFTER_LOGIN=http://localhost:5173
-APP_REDIRECT_AFTER_LOGOUT=http://localhost:5173
+MONGO_DATABASE=app
+APP_REDIRECT_AFTER_LOGIN=http://localhost:5173/auth/sign-in
+APP_REDIRECT_AFTER_LOGOUT=http://localhost:5173/auth/sign-out
 APP_JWT_KEY_PATH=srv/jwtCertificates/
-MONGO_DATABASE=myapp
 MONGO_URI=mongodb://localhost:27017/?directConnection=true
 ```
 
@@ -60,6 +88,12 @@ docker compose run --rm php vendor/bin/gf env --list  # every variable, and whet
 `APP_BASE_PATH` is `/` at the domain root, **not blank** — blank counts as unset and is a startup
 failure. Set it to `/api` when the application is served under a prefix, and change the nginx
 healthcheck in `docker-compose.yml` to match.
+
+The php container reads `.env` when it is created. After you change `.env`, recreate it:
+
+```bash
+docker compose up -d --force-recreate php
+```
 
 ### The two variables that differ by side
 
@@ -87,15 +121,22 @@ curl -s localhost:8080/health/ready  # every dependency, one line each
 Three containers: **nginx** on 8080, **php**, and **mongodb**. Mongo takes a few seconds longer than
 a plain image would — its healthcheck initiates the replica set, and php waits for it.
 
+The database starts empty. `docker compose up` does not restore `db/backup/`: the `mongo-restore`
+service is behind a compose profile, so `up` never starts it. Load data with §5 (a first user) or
+§7 (a backup). The data lives in the `mongo-data` volume and survives `docker compose down`.
+
+Use the URLs without a trailing slash. nginx answers `/health/` with a 301 to `/health`, and
+`curl` does not follow it unless you pass `-L`.
+
 ```json
-{ "status": "ok", "version": "unknown", "checks": { "mongo:myapp": "ok", "jwtKeys": "ok" } }
+{ "status": "ok", "version": "unknown", "checks": { "mongo:app": "ok", "jwtKeys": "ok" } }
 ```
 
 **Why a replica set:** every write the framework makes runs in a transaction, which MongoDB offers
 only on a replica set or a sharded cluster — so a standalone serves every read and fails every
 write. That is the failure this stack exists to prevent, and it is worth recognising on sight.
 ([Detail](https://github.com/gcgov/framework/blob/main/readme/local-development.md#1-the-database-must-be-a-replica-set) ·
-[ADR](https://github.com/gcgov/framework/blob/main/docs/adr/0004-writes-are-transactional-so-mongodb-is-a-replica-set.md))
+[ADR](https://github.com/gcgov/framework/blob/main/docs/adr/0008-writes-are-transactional-so-mongodb-is-a-replica-set.md))
 
 ## 5. Create the Bootstrap User
 
@@ -144,13 +185,23 @@ A `mongodump` of another database goes in `db/backup/`, in a directory named for
 came from. One command restores it:
 
 ```bash
-mongodump --uri="<source uri>" --db=myapp --out=db/backup   # writes db/backup/myapp/
+mongodump --uri="<source uri>" --db=app --out=db/backup   # writes db/backup/app/
 docker compose run --rm mongo-restore
 ```
 
-`mongo-restore` is a one-shot container from the same `mongo:7` image as the database, so your host
-needs no MongoDB tools at all. A compose profile keeps it out of `docker compose up`, so a restore
-is never a side effect of a boot.
+`mongo-restore` is a one-shot container from the same `mongo:7` image as the database. A compose
+profile keeps it out of `docker compose up`, so a restore is never a side effect of a boot. Run it
+again after every `docker compose down -v`.
+
+If your host has no MongoDB tools, take the dump with the same image. Run it from the repository
+root. `--entrypoint mongodump` matters: the image's own entrypoint switches to the `mongodb` user,
+which on a Linux host cannot write to the bind mount.
+
+```bash
+docker run --rm -v "${PWD}/db/backup:/backup" --entrypoint mongodump mongo:7 --uri="<source uri>" --db=app --out=/backup
+```
+
+The command works the same in PowerShell and bash. The source must be reachable from a container.
 
 | | |
 |---|---|
@@ -166,7 +217,7 @@ Point it at a directory named for a different database with `MONGO_RESTORE_FROM`
 the service name reaches `mongorestore` unchanged:
 
 ```bash
-docker compose run --rm -e MONGO_RESTORE_FROM=myapp-prod mongo-restore
+docker compose run --rm -e MONGO_RESTORE_FROM=app-prod mongo-restore
 docker compose run --rm mongo-restore --numParallelCollections=1
 ```
 
@@ -195,18 +246,31 @@ changes.
 docker compose logs -f php                       # framework logs and PHP errors
 docker compose exec php vendor/bin/gf cli:list
 docker compose exec php vendor/bin/gf cli /cli/widgets
-docker compose exec php composer ci
+docker compose exec php composer ci              # phpstan + php-cs-fixer + phpunit
 docker compose exec php vendor/bin/gf env --init # after adding a %env() reference to config.json
-docker compose exec mongodb mongosh myapp
+docker compose exec mongodb mongosh app
 ```
 
 `docker compose down` keeps the data; `down -v` drops the Mongo volume and starts over — the replica
 set re-initiates on the next boot and you create the Bootstrap User again.
 
+### The integration suite
+
+`tests/Integration` needs a real replica-set Mongo, which the stack already provides:
+
+```bash
+docker compose exec -e APP_TEST_MONGO_URI=mongodb://mongodb:27017/?replicaSet=rs0 \
+  php composer test:integration
+```
+
+It writes to its own `appTest` database and empties the collections it lists before each test.
+The unit suite (`composer test`) is driverless and needs none of this.
+
 ## Running without Docker
 
-Serve `www/` with any PHP 8.4 SAPI that has `ext-mongodb`, and use `vendor/bin/gf` directly. The
-MongoDB you point it at must still be a replica set:
+Serve `www/` with any PHP 8.4 SAPI that has `ext-mongodb`, and use `vendor/bin/gf` directly. Run
+`vendor/bin/gf chrome:install` if the application renders PDFs: the image otherwise supplies
+chrome-headless-shell. The MongoDB you point it at must still be a replica set:
 
 ```bash
 mongod --replSet rs0 --dbpath /path/to/data
@@ -232,12 +296,21 @@ With mongo under its own name on the host, drop `directConnection=true` and use
 | `/health/ready` 503 on `mongo:*` | Mongo is not up or `MONGO_URI` is wrong. `docker compose ps` shows whether its healthcheck went green. |
 | 401 on every application route | No token, or no user. §5 and §6. |
 | `mongo-restore` reports "No backup at db/backup/…" | The directory is named for the database the dump came from, and `mongodump --out=db/backup` names it for you. §7. |
-| `mongorestore` does not know what to do with file `.gitignore` | Expected. It reads `db/backup` as a dump root, and that file is what keeps the directory in git. §7. |
+| `mongorestore` does not know what to do with file `.gitignore`, `README.md` or `prelude.json` | Expected. It reads `db/backup` as a dump root. The first two keep the directory in git, and newer `mongodump` versions write `prelude.json`. §7. |
+| The database is empty after `docker compose up` | Expected. `up` never restores `db/backup/`. Run `docker compose run --rm mongo-restore`. §4, §7. |
+| `mongodump` in the `mongo:7` container fails with `permission denied` on `/backup` | The image's entrypoint switched to the `mongodb` user. Pass `--entrypoint mongodump`. §7. |
+| Everything reads fine in the container but nothing saves | `MONGO_URI` lost its pin in `docker-compose.yml` and the container took the host's `localhost` value, which resolves in there and points nowhere. §3. |
+| A request from the front end fails with a CORS error in the browser, such as "No 'Access-Control-Allow-Origin' header" on the preflight | No `CORS_ORIGIN_*` value matches the front end's origin exactly, scheme and port included. Check what nginx runs with: `docker compose exec nginx printenv CORS_ORIGIN_FRONTEND`. Fix `.env` (not `.env.local`, which compose never reads), then `docker compose up -d --force-recreate nginx`. A plain `restart` keeps the old value. |
+| `/health/` answers 301 Moved Permanently | nginx removes the trailing slash. Drop the slash, or pass `-L` to `curl`. §4. |
 | Sign-in fails for a user the restore brought in | A restore does not hand you anyone's password, only their hash. Sign in as an account you know, or `gf user:create --force`. §7. |
 | 401 "Invalid client id" | `client_id` does not equal `app.guid`. |
 | 403 after authenticating fine | The user lacks the role the route declares. `user:create --force --roles="…"`. |
 | Sign-in returns an MFA challenge and a token with no roles | `settings.forceMfaForPasswordUsers` is on. Complete `POST /auth/verifyMfaSecret` then `POST /auth/verifyMfaCode`. |
 | nginx exits immediately | Two of the three `CORS_ORIGIN_*` are equal. They become keys in an nginx `map`; a duplicate key is fatal. |
+| A PDF route answers 503 "PDF rendering is unavailable" | chrome-headless-shell is missing. In Docker it is baked into the image; on a host, `vendor/bin/gf chrome:install`. |
+| `docker compose build php` fails with `No releases available for package "pecl.php.net/mongodb"` | pecl could not download from `pecl.php.net` and hides the reason. On a network whose proxy inspects HTTPS, put the proxy's root certificate in `docker/certs/`. §1. If your network requires an explicit proxy, set it under `proxies` in `~/.docker/config.json` ([Docker docs](https://docs.docker.com/engine/cli/proxy/)). The build then gets `http_proxy`, the variable pecl reads. Variables exported in your shell do not reach the build. Otherwise `pecl.php.net` was down: try again later. |
+| `composer install` or `gf chrome:install` fails in the build with `self-signed certificate in certificate chain` | A proxy inspects HTTPS on your network. Put its root certificate in `docker/certs/`. §1. |
+| The build fails at `openssl x509` with `Could not read certificate` | A file in `docker/certs/` is not a certificate. Export it again as Base-64 (PEM) or DER. §1. |
 | `docker compose` errors that `.env` is missing | Both env files are `required: false`, so this is a Compose older than 2.24. Upgrade, or `touch .env .env.local`. |
 | The framework refuses to boot over authenticated routes | `services.auth` is absent while routes declare `authentication: true`. |
 | `composer install` complains about `ext-mongodb` on the host | Use `--ignore-platform-req=ext-mongodb`, never blanket `--ignore-platform-reqs` — that also discards the `config.platform.php` pin. |
@@ -251,6 +324,6 @@ runs `mongod` without authentication, so you do not need it locally.
 
 - **[The framework's local-development guide](https://github.com/gcgov/framework/blob/main/readme/local-development.md)** — the rules behind
   every step above, and the version that stays current.
-- **[README.md](README.md)** · **[DOCKER.md](DOCKER.md)**
+- **[README.md](README.md)** · **[DOCKER.md](DOCKER.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)**
 - **[the gf CLI](https://github.com/gcgov/framework/blob/main/readme/gf.md)** · **[environment variables](https://github.com/gcgov/framework/blob/main/readme/environment-variables.md)** ·
   **[MongoDB](https://github.com/gcgov/framework/blob/main/readme/mongodb.md)**

@@ -2,6 +2,13 @@
 #
 #   push to main   build and publish only
 #   push of v*     build, publish, and request deployment
+#   dispatch       on a v* tag: build, publish, and request deployment
+#                  on a branch: build and publish only
+#
+# auto-release.yml uses the dispatch. It tags a Release after Dependabot updates merge, and
+# a tag that GITHUB_TOKEN creates fires no push event, so it starts this workflow on the tag
+# instead. A dispatch on a tag works the same as a push of that tag, because github.ref is
+# the tag either way.
 #
 # This file is deliberately thin. The real logic lives in gcgov/deploy, so changing how
 # deployment works is one pull request rather than one per application.
@@ -17,13 +24,16 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-
-permissions:
-  contents: read
-  packages: write
+  workflow_dispatch:
 
 jobs:
   release:
+    # Declared on the job, not only the workflow: a called workflow can narrow the
+    # caller's GITHUB_TOKEN but never widen it, so without packages:write here the ghcr
+    # push fails after the whole build has already run.
+    permissions:
+      contents: read
+      packages: write
     uses: gcgov/deploy/.github/workflows/build.yml@main
     with:
       # Everything derives from this: image names, ops repo paths, database users.

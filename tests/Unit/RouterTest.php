@@ -87,6 +87,49 @@ final class RouterTest extends TestCase {
 		}
 	}
 
+	/**
+	 * A route with no role is open to every signed-in user, which is rarely what a new
+	 * route means. CLI routes are exempt: they never reach HTTP.
+	 */
+	public function testEveryHttpRouteRequiresAuthenticationAndRoles(): void {
+		foreach ( ( new router() )->getRoutes() as $route ) {
+			if ( $route->httpMethod === 'CLI' ) {
+				continue;
+			}
+			$this->assertTrue( $route->authentication, $route->route . ' must require authentication' );
+			$this->assertNotEmpty( $route->requiredRoles, $route->route . ' must require at least one role' );
+		}
+	}
+
+	public function testHttpRoutesArePrefixedWithTheBasePath(): void {
+		// tests/bootstrap.php seeds basePath = 'api'
+		foreach ( ( new router() )->getRoutes() as $route ) {
+			if ( $route->httpMethod === 'CLI' ) {
+				continue;
+			}
+			$this->assertStringStartsWith( '/api/', $route->route );
+		}
+	}
+
+	public function testCliRoutesAreNotExposedOverHttp(): void {
+		foreach ( ( new router() )->getRoutes() as $route ) {
+			if ( $route->httpMethod === 'CLI' ) {
+				continue;
+			}
+			$this->assertStringNotContainsString( '/cli/', $route->route );
+		}
+	}
+
+	/** `gf cli:list` and shell completion show the description. */
+	public function testEveryCliRouteHasADescription(): void {
+		foreach ( ( new router() )->getRoutes() as $route ) {
+			if ( $route->httpMethod !== 'CLI' ) {
+				continue;
+			}
+			$this->assertNotSame( '', $route->description, $route->route . ' needs a description' );
+		}
+	}
+
 	public function testAuthenticationReturnsTrue(): void {
 		$handler = new routeHandler( '\some\controller', 'm' );
 		$this->assertTrue( ( new router() )->authentication( $handler ) );

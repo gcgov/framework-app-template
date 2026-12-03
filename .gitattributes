@@ -1,0 +1,5 @@
+# Files that run or are read inside Linux containers must keep LF endings,
+# even on a Windows checkout with core.autocrlf=true. A CRLF restore.sh fails
+# in bash with "$'\r': command not found".
+*.sh        text eol=lf
+docker/**   text eol=lf

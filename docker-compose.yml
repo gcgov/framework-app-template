@@ -1,7 +1,7 @@
 # Local development stack. Production topology lives in the ops repository
 # (gcgov/deploy), not here — this file exists so a developer can run the app.
 #
-#   cp .env.example .env          # the variables docker compose itself needs
+#   cp .env.example .env          # local values for compose and config.json
 #   docker compose build php
 #   docker compose run --rm php vendor/bin/gf init --title="My API"
 #   docker compose up --build
@@ -45,8 +45,10 @@ services:
       MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
     volumes:
       - .:/var/www/app
-      # Keep the image's vendor/ from being shadowed by the bind mount.
+      # Keep the image's vendor/ and its baked-in chrome-headless-shell from being
+      # shadowed by the bind mount — neither is in the working tree.
       - /var/www/app/vendor
+      - /var/www/app/srv/chrome
     depends_on:
       mongodb:
         # service_healthy, not service_started: the healthcheck below is what

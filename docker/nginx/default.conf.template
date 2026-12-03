@@ -34,6 +34,7 @@ map $http_origin $cors_origin {
 
 server {
     listen 80;
+    listen [::]:80;
     server_name _;
 
     root  /var/www/app/www;
@@ -62,11 +63,16 @@ server {
     # (4) Front controller.
     location / {
         # (5) CORS preflight — answered directly, never routed to PHP.
+        # Allow-Headers must name every header the front end sends. @gcgov/apiservice
+        # sets X-Request-Id on every request; IIS passed it through allowAllRequestedHeaders,
+        # but a list without it fails the preflight, and the browser then blocks the request
+        # before it reaches PHP — sign-in shows "Unrecoverable error in local API service"
+        # and nothing is logged.
         if ($request_method = OPTIONS) {
             add_header Access-Control-Allow-Origin      $cors_origin always;
             add_header Access-Control-Allow-Credentials true always;
             add_header Access-Control-Allow-Methods     "GET, POST, PUT, DELETE, OPTIONS" always;
-            add_header Access-Control-Allow-Headers     "Authorization, Content-Type, X-MsAccessToken" always;
+            add_header Access-Control-Allow-Headers     "Authorization, Content-Type, X-MsAccessToken, X-Request-Id" always;
             add_header Access-Control-Max-Age           120 always;
             add_header Content-Type                     "text/plain; charset=utf-8" always;
             add_header Content-Length                   0 always;
@@ -86,6 +92,8 @@ server {
         # (1) Hand PHP the real client scheme from the edge.
         fastcgi_param  HTTPS           $forwarded_https  if_not_empty;
         fastcgi_param  REQUEST_SCHEME  $forwarded_scheme if_not_empty;
+        # PDFs render through headless Chrome, which is slower than a database read;
+        # 300s matches max_execution_time in docker/php/conf.d/app.ini.
         fastcgi_read_timeout 300;
 
         # add_header in a location resets inherited headers, so re-declare CORS here.

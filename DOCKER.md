@@ -128,6 +128,83 @@ Every replica must have the same keys; regenerating them signs every user out.
 
 ---
 
+## Headless Chrome
+
+The framework renders PDFs through `\gcgov\framework\services\chrome\chrome`, which runs the
+chrome-headless-shell binary from `srv/chrome/`. The `chrome` build stage installs it with
+`vendor/bin/gf chrome:install`, and the php image copies it in, along with the shared libraries
+the binary needs. There is nothing to run on a host. The dev image carries the same binary, and
+`docker-compose.yml` keeps the bind mount from hiding it.
+
+The base image is pinned to `php:8.4-fpm-bookworm` for that reason: those library names differ
+between Debian releases (`libasound2` became `libasound2t64` in trixie), and a floating base would
+break PDF rendering at build time.
+
+An application that renders no PDFs can remove the `chrome` stage, the two `COPY --from=chrome`
+lines, the shared-library `RUN` steps in the `dev` and `php` stages, and the CI step that runs
+the binary. The download is about 150 MB.
+
+---
+
+## Scheduled Tasks
+
+A **Scheduled Task** is a CLI route that runs on a cron schedule, unattended.
+
+The php image runs Scheduled Tasks itself. `gcgov/deploy` starts a second container from the same
+image, the **scheduler service**, with the php service's environment and secrets and a different
+command: `gcgov-scheduler`. That service runs no php-fpm and joins no network but the stack's own.
+The schedule lives in `gcgov/deploy`, beside the rest of the production topology. Its
+`docs/runbooks/schedule-a-task.md` describes how to add or change a task.
+
+| Part | Where | What it does |
+|---|---|---|
+| `SCHEDULE` | the scheduler service in `gcgov/deploy` | The tasks, one per line: `*/15 * * * * cli /cli/widgets` |
+| `TZ` | the same service | The time zone the schedule is read in, `America/New_York` |
+| `gcgov-scheduler` | `docker/scheduler/gcgov-scheduler`, copied to `/usr/local/bin` | Checks `SCHEDULE`, turns it into a crontab, and starts supercronic |
+| `supercronic` | the `supercronic` build stage | Runs each task at its time, as `vendor/bin/gf cli <route>` |
+| `gcgov-scheduler --health` | the service's healthcheck | Passes once every check passed and the schedule runs |
+
+The comment at the top of `docker/scheduler/gcgov-scheduler` defines the line format. In short:
+five cron fields or one `@macro`, then the kind, then the target. `cli` is the only kind.
+
+The scheduler fails closed. Each of these stops the container before its healthcheck passes, so a
+deploy fails and rolls back instead of shipping a task that never runs:
+
+- a line it cannot read, or a kind other than `cli`;
+- `SCHEDULE` or `TZ` not set, or a `TZ` that is not a time zone;
+- a route that this Release does not have. The script compares each route with
+  `vendor/bin/gf cli:list` at start. So a Release that removes or renames a scheduled route fails
+  its deploy until `gcgov/deploy` changes the schedule.
+
+`SCHEDULE` set but empty is not an error: the service starts and runs nothing. That is how a Zone
+pauses its tasks without a change to the stack.
+
+supercronic never starts a task while the previous run of the same task still goes. It writes a
+line to the container's output when each run starts and ends, with the exit code, and passes each
+line the task prints. A route exits 1 when its response status is 400 or higher.
+
+Check a schedule without a container:
+
+```bash
+TZ=America/New_York SCHEDULE='*/15 * * * * cli /cli/widgets' docker/scheduler/gcgov-scheduler --check
+```
+
+Run the scheduler in the local stack. The route check reads `.env` like any `gf` command:
+
+```bash
+docker compose run --rm -e TZ=America/New_York -e SCHEDULE='* * * * * cli /cli/widgets' php gcgov-scheduler
+```
+
+**Write a route for the scheduler.** A route that runs unattended needs three properties:
+
+1. It is safe to run again. The next run picks up where the last one stopped.
+2. It bounds its own work, so one run cannot outlast its interval by hours.
+3. It reports in its response. Counts in a `controllerDataResponse` reach the journal on every run.
+
+Give the route a description (the last argument of `new route(...)`), so `gf cli:list` explains it.
+
+---
+
 ## Health
 
 | Route | Checks | Used by |
@@ -189,15 +266,93 @@ docker build --target nginx -t ghcr.io/gcgov/<app>/nginx .
 
 In practice `.github/workflows/release.yml` does this: a push to `main` builds and publishes, a
 `v*` tag also deploys. Both call a reusable workflow in `gcgov/deploy`, so changing how deployment
-works is one pull request rather than one per application.
+works is one pull request rather than one per application. A Dependabot update can also tag and
+deploy a Release on its own. [Dependency updates](#dependency-updates) has the details.
 
 `composer.lock` is committed and `config.platform.php` pins resolution to the runtime the image
 runs. Without that pin, resolving on a newer PHP locks packages that will not install in the image.
 
 The pin is a floor, not the runtime. Composer accepts only an exact version there, so it names
-the newest 8.4 patch release. The `php:8.4-fpm` tag and CI's `PHP_VERSION: '8.4'` both float to
+the newest 8.4 patch release. The `php:8.4-fpm-bookworm` tag and CI's `PHP_VERSION: '8.4'` both float to
 the newest patch, so they never run below the floor. Raise the pin when `composer update` reports
 that a package needs a newer patch than the pin, or when a new 8.4 patch ships.
+
+---
+
+## Dependency updates
+
+Dependabot keeps the composer packages, the Dockerfile base images, and the GitHub Actions up to
+date. A minor, patch, or security update merges and deploys with no person involved:
+
+1. Every Monday at 05:00 Eastern, Dependabot opens one pull request per ecosystem. It groups the
+   minor and patch updates (`.github/dependabot.yml`). A security update arrives as soon as a
+   Dependabot alert opens.
+2. `dependabot-auto-merge.yml` arms auto-merge on a minor or patch update, and on a security
+   update that is not a major bump. The pull request merges when the required CI checks pass.
+3. CI runs again on `main`. When it passes, `auto-release.yml` tags the next patch version as a
+   GitHub Release, for example `v1.1.14` to `v1.1.15`.
+4. `auto-release.yml` starts `release.yml` on the new tag. `release.yml` builds the images and
+   asks `gcgov/deploy` to deploy them.
+
+A person still decides these cases:
+
+- A major update, including a major security update.
+- A PHP minor version, for example 8.4 to 8.5. `dependabot.yml` ignores it, because
+  `composer.json`, `config.platform.php`, and CI's `PHP_VERSION` move with it.
+- A Release when `main` holds a commit since the last tag that is not Dependabot's.
+  `auto-release.yml` does not tag it, so a person reviews and tags that work.
+- The first Release. `auto-release.yml` counts from the newest `vX.Y.Z` tag, so a person
+  pushes the first one.
+
+`auto-release.yml` also skips a Release when the updates change only `.github/`. A GitHub
+Actions update changes no image. `SUPERCRONIC_VERSION` in the Dockerfile is a build argument,
+not an image, so Dependabot does not move it: bump it by hand.
+
+### One-time setup
+
+Until the settings below exist, Dependabot still opens pull requests, but nothing merges on
+its own. The auto-merge workflow logs a warning that names the missing secrets.
+
+1. Open **Settings** → **General**. Turn on **Allow auto-merge**.
+2. On the same page, turn on **Allow squash merging**. `auto-release.yml` identifies a
+   Dependabot change by the author of the squash commit, `dependabot[bot]`.
+3. Open **Settings** → **Rules** → **Rulesets**. Add a branch ruleset for `main` that requires
+   the CI status checks. Leave its bypass list empty. Without a required check, GitHub merges at
+   once instead of waiting for CI, and the auto-merge workflow fails.
+4. Open **Settings** → **Advanced Security**. Turn on **Dependabot alerts** and **Dependabot
+   security updates**.
+5. Register a GitHub App that the `gcgov` organization owns, for example
+   `gcgov-<app>-automerge`. Give it these repository permissions, and install it on
+   `gcgov/<app>` only:
+
+   | Permission | Access | Why |
+   | --- | --- | --- |
+   | Contents | Read and write | To merge. |
+   | Pull requests | Read and write | To arm auto-merge. |
+   | Workflows | Read and write | GitHub refuses a GitHub Actions update from an App without it. |
+   | Dependabot alerts | Read | To tell a security update from a version update. |
+
+   Do not put the App on any bypass list. Auto-merge waits for CI only because the ruleset
+   holds the App back too.
+6. Add the App's client ID and private key as **Dependabot** secrets, not Actions secrets.
+   A workflow that Dependabot starts can read only Dependabot secrets.
+
+   ```bash
+   gh secret set AUTOMERGE_APP_CLIENT_ID --app dependabot --repo gcgov/<app>
+   ```
+
+   ```bash
+   gh secret set AUTOMERGE_APP_PRIVATE_KEY --app dependabot --repo gcgov/<app> < app-private-key.pem
+   ```
+
+The merge uses the App's token, not `GITHUB_TOKEN`, for two reasons. A merge that
+`GITHUB_TOKEN` makes fires no push event, so CI never runs on `main` and `auto-release.yml`
+never starts. Also, `GITHUB_TOKEN` cannot read Dependabot alerts.
+
+`auto-release.yml` itself needs no secret. It uses `GITHUB_TOKEN` to create the tag, and it
+starts `release.yml` by `workflow_dispatch`. The deploy itself still passes through
+`gcgov/deploy`. If the Zone Environment there has required reviewers, a reviewer still approves
+each deploy.
 
 ---
 
@@ -229,6 +384,12 @@ an origin allowlist and preflight handling.
 The CORS origins come from `CORS_ORIGIN_APP`, `CORS_ORIGIN_FRONTEND` and `CORS_ORIGIN_SWAGGER`,
 substituted at container start. **Keep all three distinct** — they become keys in an nginx `map`,
 and a duplicate key stops nginx from starting.
+
+The preflight's `Access-Control-Allow-Headers` names every header the front end sends:
+`Authorization`, `Content-Type`, `X-MsAccessToken`, and `X-Request-Id`, which `@gcgov/apiservice`
+sets on every request. A header missing from that list fails the preflight, and the browser
+blocks the request before it reaches PHP, so nothing is logged. Add a header there when the front
+end starts to send one.
 
 ---
 
