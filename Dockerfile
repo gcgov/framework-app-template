@@ -112,7 +112,7 @@ RUN vendor/bin/gf chrome:install
 #
 # Dependabot moves the golang image. It does not move SUPERCRONIC_VERSION: bump that by
 # hand from https://github.com/aptible/supercronic/releases.
-FROM golang:1.27.4-bookworm AS supercronic
+FROM golang:1.27.5-bookworm AS supercronic
 ARG SUPERCRONIC_VERSION=v0.2.51
 # The proxy root certificates from docker/certs/, which the base stage added to its trust
 # store. Without them `go install` fails behind an inspecting proxy, as composer does.
