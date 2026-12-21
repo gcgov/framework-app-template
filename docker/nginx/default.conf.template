@@ -11,6 +11,9 @@
 #   3. static assets     -> served directly (theme/, favicon.ico)
 #   4. front controller  -> everything else routed to index.php (REQUEST_URI preserved)
 #   5. CORS              -> allowlisted origins, credentials, preflight
+#
+# One more rule has no IIS counterpart: the client address comes from Traefik's
+# X-Forwarded-For, or from CF-Connecting-IP behind the Cloudflare proxy.
 
 # --- Scheme forwarded by the TLS-terminating edge (reverse proxy / load balancer) ---
 map $http_x_forwarded_proto $forwarded_https {
@@ -32,6 +35,32 @@ map $http_origin $cors_origin {
     "${CORS_ORIGIN_SWAGGER}"    "${CORS_ORIGIN_SWAGGER}";
 }
 
+# --- The client address behind the Cloudflare proxy. See the set_real_ip_from block below. ---
+# The real_ip rules in the server block set $remote_addr to the address Traefik saw. When
+# Cloudflare proxies the hostname, that address is a Cloudflare server, and the visitor's
+# address is in CF-Connecting-IP. An internal user reaches Traefik directly and can write that
+# header, so nginx reads it only on a request that Traefik vouches for.
+#
+# Traefik's proof is the header X-Forwarded-Tls-Client-Cert-Info. Cloudflare reaches Traefik
+# on port 8443, which refuses a connection without the Zone's edge client certificate, and
+# Traefik writes the header there from that certificate. An internal user reaches port 443,
+# where Traefik asks for no certificate and writes no header. Traefik removes the header from
+# every request first, so a client cannot write it. ADR 0017 and ADR 0018 in gcgov/deploy have
+# the design, and tests/edge-client-certificate.sh there checks Traefik's half.
+#
+# So this file holds no Cloudflare address, and nothing here changes when Cloudflare changes
+# a range. Without the proof, as in local development, in a Zone that Cloudflare does not
+# front, and for an internal user, the address is the real_ip one.
+map $http_x_forwarded_tls_client_cert_info $edge_proof {
+    default 1;
+    ""      0;
+}
+# An address and nothing else: hex digits, dots and colons. Any other value keeps the real_ip address.
+map "$edge_proof:$http_cf_connecting_ip" $client_addr {
+    default                          $remote_addr;
+    "~^1:(?<visitor>[0-9A-Fa-f.:]{2,45})$" $visitor;
+}
+
 server {
     listen 80;
     listen [::]:80;
@@ -42,6 +71,20 @@ server {
 
     # Large uploads (matches the previous IIS maxAllowedContentLength).
     client_max_body_size 1024m;
+
+    # The client address. Traefik is the only peer that can reach this container in a Zone,
+    # so PHP would record Traefik's address in the audit log and on each refresh token.
+    # Traefik sends the address it saw in X-Forwarded-For. nginx trusts that header only
+    # from a private address, which is what a container network uses. real_ip_recursive
+    # stays off: nginx then takes the last address in the header, the one the trusted peer
+    # added, and never one the client wrote. Behind the Cloudflare proxy that address is a
+    # Cloudflare server: the $client_addr map near the top of the file then takes the
+    # visitor's address from CF-Connecting-IP, and each PHP location passes it as REMOTE_ADDR.
+    set_real_ip_from 10.0.0.0/8;
+    set_real_ip_from 172.16.0.0/12;
+    set_real_ip_from 192.168.0.0/16;
+    set_real_ip_from fc00::/7;
+    real_ip_header   X-Forwarded-For;
 
     # (2) Strip trailing slash. Unconditional approximation of IIS's
     # not-a-file / not-a-directory check — safe for an API with no real
@@ -89,6 +132,9 @@ server {
         fastcgi_index  index.php;
         fastcgi_param  SCRIPT_FILENAME $document_root/index.php;
         fastcgi_param  SCRIPT_NAME     /index.php;
+        # The visitor's address behind the Cloudflare proxy, else the real_ip address. PHP-FPM
+        # keeps the last value of a parameter, so this line replaces the one in fastcgi_params.
+        fastcgi_param  REMOTE_ADDR     $client_addr;
         # (1) Hand PHP the real client scheme from the edge.
         fastcgi_param  HTTPS           $forwarded_https  if_not_empty;
         fastcgi_param  REQUEST_SCHEME  $forwarded_scheme if_not_empty;

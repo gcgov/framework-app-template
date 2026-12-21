@@ -372,6 +372,21 @@ proxy_set_header X-Forwarded-Proto $scheme;
 The bundled nginx config maps that to the `HTTPS` and `REQUEST_SCHEME` FastCGI params, so PHP sees
 the real client scheme for absolute URLs, secure cookies, and redirects.
 
+## The client address
+
+PHP records `REMOTE_ADDR` in the audit log and on each refresh token. nginx sets it with two rules
+in `docker/nginx/default.conf.template`:
+
+| Rule | Why |
+|---|---|
+| The client address comes from `X-Forwarded-For`, and only when the peer has a private address. | Without the rule, PHP gets Traefik's address for every request. |
+| On a request that carries Traefik's proof of the edge client certificate, the client address comes from `CF-Connecting-IP`. | Behind the Cloudflare proxy, Traefik sees a Cloudflare server. An internal user reaches Traefik directly and can write `CF-Connecting-IP`, so nginx reads it only with the proof header, `X-Forwarded-Tls-Client-Cert-Info`. Traefik writes that header only on port 8443, which Cloudflare reaches and which requires the edge client certificate. No Cloudflare address is in the template. ADR 0017 and ADR 0018 in `gcgov/deploy` have the design. |
+
+`tests/nginx-client-address.sh` checks both rules in a real nginx and a real PHP-FPM. It needs
+Docker. The `Nginx config lint` job in CI runs it.
+
+---
+
 ---
 
 ## What the nginx config does

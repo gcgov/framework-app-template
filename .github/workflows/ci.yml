@@ -129,6 +129,10 @@ jobs:
             -v "$PWD/docker/nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro" \
             nginx:1.27-alpine \
             sh -c 'set -e; /docker-entrypoint.sh nginx -t'
+      - name: Check the client address that nginx gives PHP
+        # Runs the same template in front of a real PHP-FPM. PHP gets the visitor's address
+        # from CF-Connecting-IP only on a request that carries the proof header of the Zone edge.
+        run: tests/nginx-client-address.sh
 
   docker-build:
     name: Docker build (${{ matrix.target }})
