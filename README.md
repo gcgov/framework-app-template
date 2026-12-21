@@ -151,6 +151,9 @@ without a live MongoDB. The integration tests skip when `APP_TEST_MONGO_URI` is 
 `phpunit` job starts a `mongo:7` replica set, runs both suites with coverage, and fails below the
 floor in `composer.json`'s `coverage:check` script.
 
+`tests/nginx-client-address.sh` needs Docker. It starts nginx and PHP-FPM and checks the client
+address that PHP records. The `Nginx config lint` job in CI runs it.
+
 `composer.lock` is resolved for the PHP that `config.platform.php` names, which is the floor of
 what the production image runs — without that pin, resolving on a newer PHP locks packages that
 will not install in the image. Keep the pin, the `php` constraint, and the Dockerfile's base image

@@ -340,6 +340,55 @@ final class ConfigFilesTest extends TestCase {
 
 
 	/**
+	 * PHP records REMOTE_ADDR in the audit log and on each refresh token. Behind Traefik that is Traefik's
+	 * address, unless nginx takes the client address from X-Forwarded-For. It may trust that header from a
+	 * private address only, and it must take the last address in it: a client can write the others.
+	 */
+	public function testNginxTakesTheClientAddressFromATrustedProxyOnly(): void {
+		$template = (string)file_get_contents( self::ROOT . '/docker/nginx/default.conf.template' );
+
+		$this->assertMatchesRegularExpression( '/^    real_ip_header\s+X-Forwarded-For;$/m', $template );
+		$this->assertDoesNotMatchRegularExpression( '/^\s*real_ip_recursive\s+on;/m', $template, 'recursive mode can return an address the client wrote' );
+
+		preg_match_all( '/^    set_real_ip_from\s+(\S+);$/m', $template, $matches );
+		$this->assertEqualsCanonicalizing( [ '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7' ], $matches[ 1 ], 'only private ranges may be trusted' );
+	}
+
+
+	/**
+	 * Behind the Cloudflare proxy, the address Traefik saw is a Cloudflare server, and the visitor's address is
+	 * in CF-Connecting-IP. An internal user reaches Traefik directly and can write that header. So nginx may
+	 * read it only on a request that carries Traefik's proof of the edge client certificate, the header
+	 * X-Forwarded-Tls-Client-Cert-Info, which a client cannot write. Traefik writes it only on port 8443, which
+	 * Cloudflare reaches and which requires the edge client certificate (gcgov/deploy, ADR 0017 and ADR 0018).
+	 * The template holds no Cloudflare address. Each PHP location must pass the result as REMOTE_ADDR.
+	 * tests/nginx-client-address.sh runs the same rules in a real nginx and PHP-FPM.
+	 */
+	public function testNginxTakesTheCloudflareVisitorAddressOnlyWithTheEdgeProof(): void {
+		$template = (string)file_get_contents( self::ROOT . '/docker/nginx/default.conf.template' );
+
+		$this->assertSame( 1, preg_match( '/^map \$http_x_forwarded_tls_client_cert_info \$edge_proof \{\n(.*?)^\}$/ms', $template, $proof ) );
+		$this->assertMatchesRegularExpression( '/^\s+""\s+0;$/m', $proof[ 1 ], 'no proof header means no proof' );
+		$this->assertMatchesRegularExpression( '/^\s+default\s+1;$/m', $proof[ 1 ] );
+
+		$this->assertSame( 1, preg_match( '/^map "\$edge_proof:\$http_cf_connecting_ip" \$client_addr \{\n(.*?)^\}$/ms', $template, $map ) );
+		$this->assertMatchesRegularExpression( '/^\s+default\s+\$remote_addr;$/m', $map[ 1 ] );
+		$this->assertMatchesRegularExpression( '/^\s+"~\^1:\(\?<visitor>\[0-9A-Fa-f\.:\]\{2,45\}\)\$"\s+\$visitor;$/m', $map[ 1 ], 'only one address, and only with the proof' );
+		$this->assertSame( 2, preg_match_all( '/^\s+\S+\s+\S+;$/m', $map[ 1 ] ), 'no other rule can set the address' );
+
+		$this->assertDoesNotMatchRegularExpression( '/^\s*geo\s/m', $template, 'an address list here would need an update each time Cloudflare changes a range' );
+		$this->assertDoesNotMatchRegularExpression( '/\$http_cf_connecting_ip(?!" \$client_addr)/', $template, 'CF-Connecting-IP is read in the one map' );
+
+		preg_match_all( '/^    location [^{\n]+\{\n(.*?)^    \}$/ms', $template, $blocks );
+		$phpBlocks = array_values( array_filter( $blocks[ 1 ], static fn( string $block ): bool => preg_match( '/^\s+include\s+fastcgi_params;$/m', $block ) === 1 ) );
+		$this->assertCount( 1, $phpBlocks, 'the front controller' );
+		foreach( $phpBlocks as $block ) {
+			$this->assertMatchesRegularExpression( '/include\s+fastcgi_params;.*^\s+fastcgi_param\s+REMOTE_ADDR\s+\$client_addr;$/ms', $block, 'each PHP location replaces REMOTE_ADDR after fastcgi_params' );
+		}
+	}
+
+
+	/**
 	 * Read one service out of the committed compose file.
 	 *
 	 * @return array<string, mixed>
